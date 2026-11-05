@@ -3,12 +3,26 @@ package com.example.theshrimpapp.features.imageoptimizer.background
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.work.*
+import androidx.work.BackoffPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import com.example.theshrimpapp.features.imageoptimizer.domain.FolderImageSelectionMode
+import com.example.theshrimpapp.features.imageoptimizer.domain.ImageProcessingOptions
+import com.example.theshrimpapp.features.imageoptimizer.domain.MAX_BATCH_CONCURRENCY
+import com.example.theshrimpapp.features.imageoptimizer.domain.OutputDestinationMode
+import com.example.theshrimpapp.features.imageoptimizer.domain.SupportedImageFormat
 import dagger.hilt.android.qualifiers.ApplicationContext
-import com.example.theshrimpapp.features.imageoptimizer.domain.*
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -35,34 +49,53 @@ class BatchRepository @Inject constructor(
         require(UUID.fromString(id).toString() == id) { "Invalid batch ID" }
         return File(context.filesDir, "batch-staging/$id").apply { mkdirs() }
     }
+
     fun candidate(id: String, position: Int) = File(directory(id), "candidate-$position")
 
     suspend fun restore() = withContext(Dispatchers.IO) {
         dao.unfinished().forEach {
             val info = work.getWorkInfosForUniqueWork("image-batch-${it.id}").get()
             if (it.state == "PROCESSING" && info.none { workInfo -> workInfo.state == WorkInfo.State.RUNNING })
-                dao.status(it.id, "INTERRUPTED", "Waiting for Android to resume background processing.")
+                dao.status(
+                    it.id,
+                    "INTERRUPTED",
+                    "Waiting for Android to resume background processing."
+                )
             enqueue(it.id)
         }
     }
+
     private suspend fun enqueue(id: String) = withContext(Dispatchers.IO) {
-        work.enqueueUniqueWork("image-batch-$id", ExistingWorkPolicy.KEEP,
+        work.enqueueUniqueWork(
+            "image-batch-$id", ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<ImageBatchWorker>()
                 .setInputData(workDataOf("jobId" to id))
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, java.util.concurrent.TimeUnit.SECONDS)
-                .addTag("image-batch").build()).result.get()
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    30,
+                    java.util.concurrent.TimeUnit.SECONDS
+                )
+                .addTag("image-batch").build()
+        ).result.get()
         Unit
     }
 
     private fun retain(uri: Uri, write: Boolean): Boolean {
-        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
+        val flags =
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
         val tree = if (uri.pathSegments.firstOrNull() == "tree")
-            android.provider.DocumentsContract.buildTreeDocumentUri(uri.authority!!,
-                android.provider.DocumentsContract.getTreeDocumentId(uri)) else uri
-        try { context.contentResolver.takePersistableUriPermission(tree, flags) }
-        catch (_: SecurityException) { return false }
-        catch (_: UnsupportedOperationException) { return false }
+            android.provider.DocumentsContract.buildTreeDocumentUri(
+                uri.authority!!,
+                android.provider.DocumentsContract.getTreeDocumentId(uri)
+            ) else uri
+        try {
+            context.contentResolver.takePersistableUriPermission(tree, flags)
+        } catch (_: SecurityException) {
+            return false
+        } catch (_: UnsupportedOperationException) {
+            return false
+        }
         return context.contentResolver.persistedUriPermissions.any {
             it.uri == tree && it.isReadPermission && (!write || it.isWritePermission)
         }
@@ -87,17 +120,36 @@ class BatchRepository @Inject constructor(
             when (destinationMode) {
                 OutputDestinationMode.CUSTOM_FOLDER -> {
                     val dest = output ?: throw IOException("Choose a custom output folder.")
-                    check(retain(dest, true)) { "Selected custom folder did not retain read/write access. Select a folder with persistent access." }
+                    check(
+                        retain(
+                            dest,
+                            true
+                        )
+                    ) { "Selected custom folder did not retain read/write access. Select a folder with persistent access." }
                 }
+
                 OutputDestinationMode.SUBFOLDER -> {
-                    val allFolders = if (sourceFolderUris.isNotEmpty()) sourceFolderUris else listOfNotNull(source, output)
+                    val allFolders =
+                        if (sourceFolderUris.isNotEmpty()) sourceFolderUris else listOfNotNull(
+                            source,
+                            output
+                        )
                     check(allFolders.isNotEmpty()) { "Choose an output folder." }
                     allFolders.forEach { folderUri ->
-                        check(retain(folderUri, true)) { "Selected folder did not retain read/write access. Select a SAF folder with persistent access." }
+                        check(
+                            retain(
+                                folderUri,
+                                true
+                            )
+                        ) { "Selected folder did not retain read/write access. Select a SAF folder with persistent access." }
                     }
                 }
+
                 OutputDestinationMode.REPLACE_ORIGINAL -> {
-                    val allFolders = if (sourceFolderUris.isNotEmpty()) sourceFolderUris else listOfNotNull(source)
+                    val allFolders =
+                        if (sourceFolderUris.isNotEmpty()) sourceFolderUris else listOfNotNull(
+                            source
+                        )
                     allFolders.forEach { folderUri ->
                         retain(folderUri, true)
                     }
@@ -105,11 +157,19 @@ class BatchRepository @Inject constructor(
             }
             val id = UUID.randomUUID().toString()
             val job = BatchJob(
-                id = id, outputTree = output?.toString(), sourceTree = source?.toString(),
-                sourceFolderName = sourceFolderName, outputFolderName = outputFolderName,
-                concurrency = concurrency, mode = options.processingMode.name, dimension = options.maxDimension,
-                keepOriginal = options.keepOriginalSize, format = options.outputFormat.name, quality = options.quality,
-                background = options.backgroundColor.value.toLong(), preserveMetadata = options.preserveMetadata,
+                id = id,
+                outputTree = output?.toString(),
+                sourceTree = source?.toString(),
+                sourceFolderName = sourceFolderName,
+                outputFolderName = outputFolderName,
+                concurrency = concurrency,
+                mode = options.processingMode.name,
+                dimension = options.maxDimension,
+                keepOriginal = options.keepOriginalSize,
+                format = options.outputFormat.name,
+                quality = options.quality,
+                background = options.backgroundColor.value.toLong(),
+                preserveMetadata = options.preserveMetadata,
                 destinationMode = destinationMode.name,
                 readNestedFolders = readNestedFolders,
                 folderImageSelectionMode = folderImageSelectionMode.name,
@@ -125,7 +185,14 @@ class BatchRepository @Inject constructor(
                     coroutineContext.ensureActive()
                     val origBytes = input.sizeBytes ?: 0L
                     val itemSourceUriStr = input.sourceTreeUri?.toString()
-                    if (retain(input.uri, false)) BatchItem(id, index, input.uri.toString(), input.name, sourceTreeUri = itemSourceUriStr, originalBytes = origBytes)
+                    if (retain(input.uri, false)) BatchItem(
+                        id,
+                        index,
+                        input.uri.toString(),
+                        input.name,
+                        sourceTreeUri = itemSourceUriStr,
+                        originalBytes = origBytes
+                    )
                     else {
                         val staged = File(directory(id), "input-$index")
                         try {
@@ -140,12 +207,29 @@ class BatchRepository @Inject constructor(
                                     }
                                 }
                             } ?: throw IOException("Input cannot be opened; select it again.")
-                            BatchItem(id, index, Uri.fromFile(staged).toString(), input.name, originalUri = input.uri.toString(), sourceTreeUri = itemSourceUriStr, originalBytes = origBytes)
-                        } catch (e: CancellationException) { throw e }
-                        catch (e: Exception) {
+                            BatchItem(
+                                id,
+                                index,
+                                Uri.fromFile(staged).toString(),
+                                input.name,
+                                originalUri = input.uri.toString(),
+                                sourceTreeUri = itemSourceUriStr,
+                                originalBytes = origBytes
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
                             staged.delete()
-                            BatchItem(id, index, input.uri.toString(), input.name, sourceTreeUri = itemSourceUriStr, state = "FAILED",
-                                reason = "Input access failed: ${e.localizedMessage}", originalBytes = origBytes)
+                            BatchItem(
+                                id,
+                                index,
+                                input.uri.toString(),
+                                input.name,
+                                sourceTreeUri = itemSourceUriStr,
+                                state = "FAILED",
+                                reason = "Input access failed: ${e.localizedMessage}",
+                                originalBytes = origBytes
+                            )
                         }
                     }
                 }
@@ -160,12 +244,28 @@ class BatchRepository @Inject constructor(
             }
         }
     }
-    suspend fun cancel(id: String) { dao.cancel(id); enqueue(id) }
-    fun cleanup(id: String) { directory(id).deleteRecursively() }
+
+    suspend fun cancel(id: String) {
+        dao.cancel(id); enqueue(id)
+    }
+
+    fun cleanup(id: String) {
+        directory(id).deleteRecursively()
+    }
+
     fun cleanupStaleCache() {
-        val prefixes = listOf("reduce-size-", "post-opt-", "shrimp-input-", "shrimp-png-", "shrimp-jpeg-", "shrimp-webp-", "save-candidate-")
+        val prefixes = listOf(
+            "reduce-size-",
+            "post-opt-",
+            "shrimp-input-",
+            "shrimp-png-",
+            "shrimp-jpeg-",
+            "shrimp-webp-",
+            "save-candidate-"
+        )
         val cutoff = System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(1)
-        context.cacheDir.listFiles()?.filter { file -> file.isFile && file.lastModified() < cutoff && prefixes.any(file.name::startsWith) }
+        context.cacheDir.listFiles()
+            ?.filter { file -> file.isFile && file.lastModified() < cutoff && prefixes.any(file.name::startsWith) }
             ?.forEach { it.delete() }
     }
 }

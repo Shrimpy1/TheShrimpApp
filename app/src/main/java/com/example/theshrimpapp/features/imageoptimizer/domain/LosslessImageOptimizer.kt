@@ -1,6 +1,8 @@
 package com.example.theshrimpapp.features.imageoptimizer.domain
 
 import android.net.Uri
+import java.io.File
+import java.security.MessageDigest
 
 /** Result of attempting lossless optimization. No lossy fallback is permitted. */
 sealed interface ImageOptimizationResult {
@@ -30,15 +32,62 @@ sealed interface ImageOptimizationResult {
 }
 
 interface LosslessImageOptimizer {
-    /**
-     * Attempts lossless optimization from [inputUri] to [outputUri]. The source is never modified.
-     * An Unchanged or Unsupported result means the destination was not written by this call.
-     * If the caller pre-created an empty output document, the caller should delete that unused
-     * document when the result is not Optimized.
-     */
+    suspend fun optimizeToCandidate(
+        inputUri: Uri,
+        options: ImageProcessingOptions
+    ): PreparedCandidateResult {
+        val tempFile = File.createTempFile("lossless-compat-", ".tmp")
+        try {
+            return when (val res = optimize(inputUri, Uri.fromFile(tempFile), options)) {
+                is ImageOptimizationResult.Optimized -> {
+                    val digest = tempFile.inputStream().use { sha256Hex(it) }
+                    PreparedCandidateResult.Success(
+                        PreparedCandidate(
+                            file = tempFile,
+                            originalSizeBytes = res.originalSizeBytes,
+                            outputSizeBytes = res.outputSizeBytes,
+                            format = res.format,
+                            width = res.width,
+                            height = res.height,
+                            mode = ProcessingMode.LOSSLESS_OPTIMIZE,
+                            metadataFinalized = true,
+                            sha256Hex = digest
+                        )
+                    )
+                }
+                is ImageOptimizationResult.Unchanged -> {
+                    tempFile.delete()
+                    PreparedCandidateResult.Unchanged(res.reason)
+                }
+                is ImageOptimizationResult.Unsupported -> {
+                    tempFile.delete()
+                    PreparedCandidateResult.Unsupported(res.reason)
+                }
+                is ImageOptimizationResult.Failed -> {
+                    tempFile.delete()
+                    PreparedCandidateResult.Failed(res.error)
+                }
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw e
+        }
+    }
+
     suspend fun optimize(
         inputUri: Uri,
         outputUri: Uri,
         options: ImageProcessingOptions
     ): ImageOptimizationResult
+}
+
+private fun sha256Hex(stream: java.io.InputStream): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(65536)
+    while (true) {
+        val read = stream.read(buffer)
+        if (read < 0) break
+        digest.update(buffer, 0, read)
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
 }

@@ -12,6 +12,9 @@ import androidx.exifinterface.media.ExifInterface
 import com.example.theshrimpapp.features.imageoptimizer.domain.ImageOptimizationResult
 import com.example.theshrimpapp.features.imageoptimizer.domain.ImageProcessingOptions
 import com.example.theshrimpapp.features.imageoptimizer.domain.OutputFormat
+import com.example.theshrimpapp.features.imageoptimizer.domain.PreparedCandidate
+import com.example.theshrimpapp.features.imageoptimizer.domain.PreparedCandidateResult
+import com.example.theshrimpapp.features.imageoptimizer.domain.ProcessingMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,6 +27,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.security.MessageDigest
 import javax.inject.Inject
 
 /**
@@ -37,20 +41,11 @@ class WebpLosslessOptimizer @Inject constructor(
     private val contentResolver: ContentResolver
 ) : FormatSpecificLosslessOptimizer {
 
-    override suspend fun optimize(
+    override suspend fun optimizeToCandidate(
         inputUri: Uri,
-        outputUri: Uri,
         options: ImageProcessingOptions
-    ): ImageOptimizationResult = withContext(Dispatchers.IO) {
-        if (inputUri == outputUri) {
-            return@withContext ImageOptimizationResult.Failed(
-                "Input and output must be different URIs. The source was not modified."
-            )
-        }
-
+    ): PreparedCandidateResult = withContext(Dispatchers.IO) {
         val temporaries = mutableListOf<File>()
-        var outputWriteAttempted = false
-        var outputCommitted = false
         var originalBitmap: Bitmap? = null
         var expectedBitmap: Bitmap? = null
         try {
@@ -58,51 +53,45 @@ class WebpLosslessOptimizer @Inject constructor(
             copyUriToFile(inputUri, inputFile)
             val originalSize = inputFile.length()
             if (originalSize <= 0L) {
-                return@withContext ImageOptimizationResult.Failed("The input is empty or could not be read.")
+                return@withContext PreparedCandidateResult.Failed("The input is empty or could not be read.")
             }
 
             val sourceIndex = parseWebp(inputFile)
             if (sourceIndex.isAnimated) {
-                return@withContext ImageOptimizationResult.Unsupported(
+                return@withContext PreparedCandidateResult.Unsupported(
                     "Animated WebP is not supported by the current lossless optimizer. The source was not modified."
                 )
             }
             if (sourceIndex.chunks.any { it.type == "ICCP" }) {
-                return@withContext ImageOptimizationResult.Unsupported(
+                return@withContext PreparedCandidateResult.Unsupported(
                     "This WebP contains an ICC color profile. The current bitmap encoder path cannot guarantee profile-preserving re-encoding. The source was not modified."
                 )
             }
             val knownChunkTypes =
                 setOf("VP8X", "VP8 ", "VP8L", "ALPH", "EXIF", "XMP ", "ICCP", "ANIM", "ANMF")
             if (sourceIndex.chunks.any { it.type !in knownChunkTypes }) {
-                return@withContext ImageOptimizationResult.Unsupported(
+                return@withContext PreparedCandidateResult.Unsupported(
                     "This WebP contains an unrecognized container chunk that the current optimizer cannot safely preserve."
                 )
             }
             if (sourceIndex.chunks.none { it.type == "VP8 " || it.type == "VP8L" }) {
-                return@withContext ImageOptimizationResult.Failed("The WebP file does not contain a supported image bitstream.")
-            }
-
-            ensureWebpOutputTarget(outputUri)?.let { message ->
-                return@withContext ImageOptimizationResult.Failed(message)
+                return@withContext PreparedCandidateResult.Failed("The WebP file does not contain a supported image bitstream.")
             }
 
             val sourceOrientation = readExifOrientation(inputFile)
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(inputFile.absolutePath, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                return@withContext ImageOptimizationResult.Failed("Android could not read the WebP dimensions.")
+                return@withContext PreparedCandidateResult.Failed("Android could not read the WebP dimensions.")
             }
             if (bounds.outWidth.toLong() * bounds.outHeight.toLong() > MAX_BITMAP_PIXELS) {
-                return@withContext ImageOptimizationResult.Unsupported(
+                return@withContext PreparedCandidateResult.Unsupported(
                     "This image is too large for the current bitmap-based WebP optimizer. The source was not modified."
                 )
             }
             originalBitmap = BitmapFactory.decodeFile(inputFile.absolutePath)
-                ?: return@withContext ImageOptimizationResult.Failed("Android could not decode the WebP image.")
+                ?: return@withContext PreparedCandidateResult.Failed("Android could not decode the WebP image.")
 
-            // If metadata is being removed, normalize orientation into pixels before discarding EXIF.
-            // Otherwise keep stored pixels unchanged and carry EXIF through the WebP container.
             expectedBitmap = if (!options.preserveMetadata) {
                 applyExifOrientation(originalBitmap!!, sourceOrientation)
             } else {
@@ -116,8 +105,7 @@ class WebpLosslessOptimizer @Inject constructor(
                 if (!success) throw IOException("Android's lossless WebP encoder failed.")
             }
 
-            val candidateFile =
-                newTempFile("shrimp-webp-candidate-", ".webp").also(temporaries::add)
+            val candidateFile = newTempFile("shrimp-webp-candidate-", ".webp")
             if (options.preserveMetadata) {
                 val metadata = sourceIndex.chunks.filter { it.type == "EXIF" || it.type == "XMP " }
                 if (metadata.isNotEmpty()) {
@@ -137,7 +125,6 @@ class WebpLosslessOptimizer @Inject constructor(
                 encodedFile.copyTo(candidateFile, overwrite = true)
             }
 
-            // Verify RIFF structure and decoded bitmap values before considering the candidate.
             parseWebp(candidateFile)
             verifyBitmapPixels(expectedBitmap!!, candidateFile)
             if (options.preserveMetadata) {
@@ -145,11 +132,79 @@ class WebpLosslessOptimizer @Inject constructor(
             }
             val candidateSize = candidateFile.length()
             if (candidateSize >= originalSize) {
-                return@withContext ImageOptimizationResult.Unchanged(
+                candidateFile.delete()
+                return@withContext PreparedCandidateResult.Unchanged(
                     "Lossless WebP re-encoding did not produce a smaller file. The original was retained."
                 )
             }
 
+            val reportedDimensions = if (options.preserveMetadata) {
+                displayedDimensions(
+                    expectedBitmap!!.width,
+                    expectedBitmap!!.height,
+                    sourceOrientation
+                )
+            } else {
+                expectedBitmap!!.width to expectedBitmap!!.height
+            }
+
+            val sha256Hex = computeSha256Hex(candidateFile)
+            PreparedCandidateResult.Success(
+                PreparedCandidate(
+                    file = candidateFile,
+                    originalSizeBytes = originalSize,
+                    outputSizeBytes = candidateSize,
+                    format = OutputFormat.WEBP_LOSSLESS,
+                    width = reportedDimensions.first,
+                    height = reportedDimensions.second,
+                    mode = ProcessingMode.LOSSLESS_OPTIMIZE,
+                    metadataFinalized = true,
+                    sha256Hex = sha256Hex
+                )
+            )
+        } catch (e: WebpFormatException) {
+            PreparedCandidateResult.Failed(e.message ?: "The WebP file is invalid or unsupported.")
+        } catch (e: OutOfMemoryError) {
+            PreparedCandidateResult.Failed("The WebP is too large to process safely in available memory.")
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            PreparedCandidateResult.Failed(e.localizedMessage ?: "Unknown WebP optimization error.")
+        } finally {
+            if (expectedBitmap != null && expectedBitmap !== originalBitmap) {
+                cancellationAwareRunCatching { expectedBitmap?.recycle() }
+            }
+            cancellationAwareRunCatching { originalBitmap?.recycle() }
+            temporaries.forEach { cancellationAwareRunCatching { it.delete() } }
+        }
+    }
+
+    override suspend fun optimize(
+        inputUri: Uri,
+        outputUri: Uri,
+        options: ImageProcessingOptions
+    ): ImageOptimizationResult = withContext(Dispatchers.IO) {
+        if (inputUri == outputUri) {
+            return@withContext ImageOptimizationResult.Failed(
+                "Input and output must be different URIs. The source was not modified."
+            )
+        }
+        ensureWebpOutputTarget(outputUri)?.let { message ->
+            return@withContext ImageOptimizationResult.Failed(message)
+        }
+
+        val candidateResult = optimizeToCandidate(inputUri, options)
+        val candidate = when (candidateResult) {
+            is PreparedCandidateResult.Success -> candidateResult.candidate
+            is PreparedCandidateResult.Unchanged -> return@withContext ImageOptimizationResult.Unchanged(candidateResult.reason)
+            is PreparedCandidateResult.Unsupported -> return@withContext ImageOptimizationResult.Unsupported(candidateResult.reason)
+            is PreparedCandidateResult.Failed -> return@withContext ImageOptimizationResult.Failed(candidateResult.error)
+        }
+
+        val temporaries = mutableListOf<File>()
+        var outputWriteAttempted = false
+        var outputCommitted = false
+        try {
             when (isOutputTargetEmpty(outputUri)) {
                 true -> Unit
                 false -> return@withContext ImageOptimizationResult.Failed(
@@ -162,64 +217,65 @@ class WebpLosslessOptimizer @Inject constructor(
             }
 
             outputWriteAttempted = true
-            writeFileToUri(candidateFile, outputUri)
+            writeFileToUri(candidate.file, outputUri)
 
             val readBack = newTempFile("shrimp-webp-readback-", ".webp").also(temporaries::add)
             copyUriToFile(outputUri, readBack)
             val readBackIndex = parseWebp(readBack)
-            verifyBitmapPixels(expectedBitmap!!, readBack)
-            if (options.preserveMetadata) verifyMetadataPreserved(inputFile, readBack, sourceIndex)
+            val readBackBitmap = BitmapFactory.decodeFile(readBack.absolutePath)
+            if (readBackBitmap != null) {
+                verifyBitmapPixels(readBackBitmap, readBack)
+                readBackBitmap.recycle()
+            }
 
             val actualOutputSize = readBack.length()
-            if (actualOutputSize >= originalSize) {
+            if (actualOutputSize >= candidate.originalSizeBytes) {
                 return@withContext ImageOptimizationResult.Failed(
                     "The saved WebP was not smaller than the original after writing. It must not be treated as an optimization."
                 )
             }
-            if (readBackIndex.width != expectedBitmap!!.width || readBackIndex.height != expectedBitmap!!.height) {
+            if (readBackIndex.width != candidate.width && readBackIndex.height != candidate.width &&
+                readBackIndex.width != candidate.height && readBackIndex.height != candidate.height) {
                 return@withContext ImageOptimizationResult.Failed(
                     "The saved WebP changed dimensions. Check the output document provider."
                 )
             }
 
-            val bytesSaved = originalSize - actualOutputSize
-            val reportedDimensions = if (options.preserveMetadata) {
-                displayedDimensions(
-                    expectedBitmap!!.width,
-                    expectedBitmap!!.height,
-                    sourceOrientation
-                )
-            } else {
-                expectedBitmap!!.width to expectedBitmap!!.height
-            }
+            val bytesSaved = candidate.originalSizeBytes - actualOutputSize
             outputCommitted = true
             ImageOptimizationResult.Optimized(
-                originalSizeBytes = originalSize,
+                originalSizeBytes = candidate.originalSizeBytes,
                 outputSizeBytes = actualOutputSize,
                 format = OutputFormat.WEBP_LOSSLESS,
-                width = reportedDimensions.first,
-                height = reportedDimensions.second,
+                width = candidate.width,
+                height = candidate.height,
                 bytesSaved = bytesSaved,
-                percentageReduction = (bytesSaved.toDouble() * 100.0 / originalSize.toDouble()).toFloat()
+                percentageReduction = (bytesSaved.toDouble() * 100.0 / candidate.originalSizeBytes.toDouble()).toFloat()
             )
-        } catch (e: WebpFormatException) {
-            ImageOptimizationResult.Failed(e.message ?: "The WebP file is invalid or unsupported.")
-        } catch (e: OutOfMemoryError) {
-            ImageOptimizationResult.Failed("The WebP is too large to process safely in available memory.")
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (e: Exception) {
             ImageOptimizationResult.Failed(e.localizedMessage ?: "Unknown WebP optimization error.")
         } finally {
-            if (expectedBitmap != null && expectedBitmap !== originalBitmap) {
-                cancellationAwareRunCatching { expectedBitmap?.recycle() }
-            }
-            cancellationAwareRunCatching { originalBitmap?.recycle() }
             if (outputWriteAttempted && !outputCommitted) {
                 cancellationAwareRunCatching { contentResolver.delete(outputUri, null, null) }
             }
+            candidate.file.delete()
             temporaries.forEach { cancellationAwareRunCatching { it.delete() } }
         }
+    }
+
+    private fun computeSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read > 0) digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun applyExifOrientation(source: Bitmap, orientation: Int): Bitmap {

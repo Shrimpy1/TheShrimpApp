@@ -5,6 +5,7 @@ import android.net.Uri
 import com.example.theshrimpapp.features.imageoptimizer.domain.ImageOptimizationResult
 import com.example.theshrimpapp.features.imageoptimizer.domain.ImageProcessingOptions
 import com.example.theshrimpapp.features.imageoptimizer.domain.LosslessImageOptimizer
+import com.example.theshrimpapp.features.imageoptimizer.domain.PreparedCandidateResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -20,6 +21,30 @@ class DefaultLosslessImageOptimizer @Inject constructor(
     private val webpOptimizer: WebpLosslessOptimizer,
     private val contentResolver: ContentResolver
 ) : LosslessImageOptimizer {
+
+    override suspend fun optimizeToCandidate(
+        inputUri: Uri,
+        options: ImageProcessingOptions
+    ): PreparedCandidateResult = withContext(Dispatchers.IO) {
+        val format = try {
+            detectFormat(inputUri)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            return@withContext PreparedCandidateResult.Failed(
+                e.localizedMessage ?: "Could not read the selected image."
+            )
+        }
+
+        when (format) {
+            InputFormat.PNG -> pngOptimizer.optimizeToCandidate(inputUri, options)
+            InputFormat.JPEG -> jpegOptimizer.optimizeToCandidate(inputUri, options)
+            InputFormat.WEBP -> webpOptimizer.optimizeToCandidate(inputUri, options)
+            null -> PreparedCandidateResult.Unsupported(
+                "The selected file is not a supported PNG, JPEG, or WebP image."
+            )
+        }
+    }
 
     override suspend fun optimize(
         inputUri: Uri,

@@ -43,7 +43,9 @@ data class BatchJob(
     val error: String? = null,
     val readNestedFolders: Boolean = false,
     val folderImageSelectionMode: String = com.example.theshrimpapp.features.imageoptimizer.domain.FolderImageSelectionMode.ALL_SUPPORTED.name,
-    val customSupportedFormats: String = com.example.theshrimpapp.features.imageoptimizer.domain.SupportedImageFormat.entries.joinToString(",") { it.name },
+    val customSupportedFormats: String = com.example.theshrimpapp.features.imageoptimizer.domain.SupportedImageFormat.entries.joinToString(
+        ","
+    ) { it.name },
     val filterByFileSize: Boolean = false,
     val minFileSizeMbInput: String = "",
     val maxFileSizeMbInput: String = "",
@@ -51,7 +53,9 @@ data class BatchJob(
 ) {
     fun options(): ImageProcessingOptions {
         val policy = try {
-            com.example.theshrimpapp.features.imageoptimizer.domain.PostOptimizationPolicy.valueOf(postOptimizationPolicy)
+            com.example.theshrimpapp.features.imageoptimizer.domain.PostOptimizationPolicy.valueOf(
+                postOptimizationPolicy
+            )
         } catch (_: Exception) {
             com.example.theshrimpapp.features.imageoptimizer.domain.PostOptimizationPolicy.TRY_LOSSLESS
         }
@@ -66,7 +70,9 @@ data class BatchJob(
         if (customSupportedFormats.isBlank()) return emptySet()
         return customSupportedFormats.split(",").mapNotNull { name ->
             try {
-                com.example.theshrimpapp.features.imageoptimizer.domain.SupportedImageFormat.valueOf(name.trim())
+                com.example.theshrimpapp.features.imageoptimizer.domain.SupportedImageFormat.valueOf(
+                    name.trim()
+                )
             } catch (_: Exception) {
                 null
             }

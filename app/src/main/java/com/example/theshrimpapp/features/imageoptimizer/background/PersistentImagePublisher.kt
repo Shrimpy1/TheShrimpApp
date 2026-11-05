@@ -56,13 +56,16 @@ class PersistentImagePublisher @Inject constructor(
                 }
                 val known =
                     item.outputUri?.let { DocumentFile.fromSingleUri(context, it.toUri()) }
-                val treeUriStr = item.sourceTreeUri ?: job.outputTree ?: job.sourceTree ?: return@withContext null
+                val treeUriStr = item.sourceTreeUri ?: job.outputTree ?: job.sourceTree
+                ?: return@withContext null
                 var directory = DocumentFile.fromTreeUri(context, treeUriStr.toUri())
                 if (job.destinationMode == OutputDestinationMode.SUBFOLDER.name && job.outputTree == null) {
                     directory = directory?.findFile("Optimized")
                 }
                 val document =
-                    known?.takeIf { it.exists() } ?: directory?.findFile(item.outputName ?: reservedName(job, item))
+                    known?.takeIf { it.exists() } ?: directory?.findFile(
+                        item.outputName ?: reservedName(job, item)
+                    )
                     ?: return@withContext null
                 if (sameDocument(document.uri, item.originalUri.toUri())) return@withContext null
                 val expected = candidate.inputStream().use { fingerprint(it) }
@@ -115,8 +118,13 @@ class PersistentImagePublisher @Inject constructor(
                 return@withContext withContext(NonCancellable) {
                     try {
                         val treeUriStr = item.sourceTreeUri ?: job.sourceTree ?: job.outputTree
-                        val parentDir = treeUriStr?.let { DocumentFile.fromTreeUri(context, it.toUri()) }
-                        val originalDoc = parentDir?.findFile(origName) ?: DocumentFile.fromSingleUri(context, targetUri)
+                        val parentDir =
+                            treeUriStr?.let { DocumentFile.fromTreeUri(context, it.toUri()) }
+                        val originalDoc =
+                            parentDir?.findFile(origName) ?: DocumentFile.fromSingleUri(
+                                context,
+                                targetUri
+                            )
 
                         val finalDoc: DocumentFile
                         if (parentDir != null && parentDir.canWrite()) {
@@ -131,7 +139,7 @@ class PersistentImagePublisher @Inject constructor(
                             }
                         } else {
                             finalDoc = originalDoc ?: DocumentFile.fromSingleUri(context, targetUri)
-                                ?: throw IOException("Original file is unavailable.")
+                                    ?: throw IOException("Original file is unavailable.")
                         }
 
                         val outStream = resolver.openOutputStream(finalDoc.uri, "wt")
@@ -192,7 +200,8 @@ class PersistentImagePublisher @Inject constructor(
                 }
                 val existing =
                     item.outputUri?.let { DocumentFile.fromSingleUri(context, it.toUri()) }
-                        ?.takeIf { it.exists() } ?: PerformanceTracker.trackStage(PerformanceStage.DIRECTORY_QUERY) {
+                        ?.takeIf { it.exists() }
+                        ?: PerformanceTracker.trackStage(PerformanceStage.DIRECTORY_QUERY) {
                             PerformanceTracker.incrementCounter(PerformanceCounter.DIRECTORY_QUERIES)
                             directory.findFile(name)
                         }
@@ -257,7 +266,10 @@ class PersistentImagePublisher @Inject constructor(
                             ?.use { out ->
                                 candidate.inputStream().use { input ->
                                     val copied = input.copyTo(out)
-                                    PerformanceTracker.incrementCounter(PerformanceCounter.BYTES_WRITTEN, copied)
+                                    PerformanceTracker.incrementCounter(
+                                        PerformanceCounter.BYTES_WRITTEN,
+                                        copied
+                                    )
                                 }
                             }
                             ?: throw IOException("Cannot write output.")

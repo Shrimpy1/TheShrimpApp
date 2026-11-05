@@ -8,6 +8,9 @@ import androidx.exifinterface.media.ExifInterface
 import com.example.theshrimpapp.features.imageoptimizer.domain.ImageOptimizationResult
 import com.example.theshrimpapp.features.imageoptimizer.domain.ImageProcessingOptions
 import com.example.theshrimpapp.features.imageoptimizer.domain.OutputFormat
+import com.example.theshrimpapp.features.imageoptimizer.domain.PreparedCandidate
+import com.example.theshrimpapp.features.imageoptimizer.domain.PreparedCandidateResult
+import com.example.theshrimpapp.features.imageoptimizer.domain.ProcessingMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -17,8 +20,10 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import androidx.documentfile.provider.DocumentFile
 import java.security.MessageDigest
 import java.util.zip.CRC32
 import java.util.zip.Deflater
@@ -37,6 +42,95 @@ class PngLosslessOptimizer @Inject constructor(
     private val contentResolver: ContentResolver
 ) : FormatSpecificLosslessOptimizer {
 
+    override suspend fun optimizeToCandidate(
+        inputUri: Uri,
+        options: ImageProcessingOptions
+    ): PreparedCandidateResult = withContext(Dispatchers.IO) {
+        val temporaryFiles = mutableListOf<File>()
+        try {
+            val inputFile = newTempFile("shrimp-input-", ".bin").also(temporaryFiles::add)
+            copyUriToFile(inputUri, inputFile)
+            val originalSize = inputFile.length()
+            if (originalSize <= 0L) {
+                return@withContext PreparedCandidateResult.Failed("The input is empty or could not be read.")
+            }
+
+            val format = detectFormat(inputFile)
+                ?: return@withContext PreparedCandidateResult.Unsupported(
+                    "The selected file is not a supported PNG, JPEG, or WebP image."
+                )
+
+            if (format != DetectedFormat.PNG) {
+                val label = when (format) {
+                    DetectedFormat.JPEG -> "JPEG"
+                    DetectedFormat.WEBP -> "WebP"
+                    DetectedFormat.PNG -> "PNG"
+                }
+                return@withContext PreparedCandidateResult.Unsupported(
+                    "No verified lossless $label optimizer is configured. The source and destination were not modified."
+                )
+            }
+
+            val candidateFile = newTempFile("shrimp-png-candidate-", ".png")
+            val originalIndex = indexPng(inputFile)
+            if (originalIndex.isAnimated) {
+                candidateFile.delete()
+                return@withContext PreparedCandidateResult.Unsupported(
+                    "Animated PNG is not supported by the current lossless optimizer. The source was not modified."
+                )
+            }
+
+            val orientation = readExifOrientation(inputFile)
+            val originalPixelDigest = recompressPngIdat(inputFile, originalIndex, candidateFile, options.preserveMetadata)
+            val candidateIndex = indexPng(candidateFile)
+            val candidateDigest = digestInflatedPngIdat(candidateFile, candidateIndex)
+            if (!originalPixelDigest.contentEquals(candidateDigest)) {
+                candidateFile.delete()
+                return@withContext PreparedCandidateResult.Failed(
+                    "Lossless validation failed: the optimized PNG scanline data does not match the source."
+                )
+            }
+
+            val candidateSize = candidateFile.length()
+            if (candidateSize >= originalSize) {
+                candidateFile.delete()
+                return@withContext PreparedCandidateResult.Unchanged(
+                    "No lossless savings. The original is already as small or smaller than the candidate."
+                )
+            }
+
+            val displaySize = displayedDimensions(
+                originalIndex.width,
+                originalIndex.height,
+                orientation
+            )
+            val sha256Hex = computeSha256Hex(candidateFile)
+            PreparedCandidateResult.Success(
+                PreparedCandidate(
+                    file = candidateFile,
+                    originalSizeBytes = originalSize,
+                    outputSizeBytes = candidateSize,
+                    format = OutputFormat.PNG,
+                    width = displaySize.first,
+                    height = displaySize.second,
+                    mode = ProcessingMode.LOSSLESS_OPTIMIZE,
+                    metadataFinalized = true,
+                    sha256Hex = sha256Hex
+                )
+            )
+        } catch (e: PngFormatException) {
+            PreparedCandidateResult.Failed(e.message ?: "The PNG file is invalid or unsupported.")
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            PreparedCandidateResult.Failed(
+                e.localizedMessage ?: "Unknown lossless optimization error. The original was not intentionally modified."
+            )
+        } finally {
+            temporaryFiles.forEach { file -> cancellationAwareRunCatching { file.delete() } }
+        }
+    }
+
     override suspend fun optimize(
         inputUri: Uri,
         outputUri: Uri,
@@ -47,66 +141,22 @@ class PngLosslessOptimizer @Inject constructor(
                 "Input and output must be different URIs. The source was not modified."
             )
         }
+        ensurePngOutputTarget(outputUri)?.let { message ->
+            return@withContext ImageOptimizationResult.Failed(message)
+        }
+
+        val candidateResult = optimizeToCandidate(inputUri, options)
+        val candidate = when (candidateResult) {
+            is PreparedCandidateResult.Success -> candidateResult.candidate
+            is PreparedCandidateResult.Unchanged -> return@withContext ImageOptimizationResult.Unchanged(candidateResult.reason)
+            is PreparedCandidateResult.Unsupported -> return@withContext ImageOptimizationResult.Unsupported(candidateResult.reason)
+            is PreparedCandidateResult.Failed -> return@withContext ImageOptimizationResult.Failed(candidateResult.error)
+        }
 
         val temporaryFiles = mutableListOf<File>()
         var outputWriteAttempted = false
         var outputCommitted = false
         try {
-            val inputFile = newTempFile("shrimp-input-", ".bin").also(temporaryFiles::add)
-            copyUriToFile(inputUri, inputFile)
-            val originalSize = inputFile.length()
-            if (originalSize <= 0L) {
-                return@withContext ImageOptimizationResult.Failed("The input is empty or could not be read.")
-            }
-
-            val format = detectFormat(inputFile)
-                ?: return@withContext ImageOptimizationResult.Unsupported(
-                    "The selected file is not a supported PNG, JPEG, or WebP image."
-                )
-
-            if (format != DetectedFormat.PNG) {
-                val label = when (format) {
-                    DetectedFormat.JPEG -> "JPEG"
-                    DetectedFormat.WEBP -> "WebP"
-                    DetectedFormat.PNG -> "PNG"
-                }
-                return@withContext ImageOptimizationResult.Unsupported(
-                    "No verified lossless $label optimizer is configured. The source and destination were not modified."
-                )
-            }
-
-            ensurePngOutputTarget(outputUri)?.let { message ->
-                return@withContext ImageOptimizationResult.Failed(message)
-            }
-
-            val candidateFile = newTempFile("shrimp-png-candidate-", ".png")
-                .also(temporaryFiles::add)
-            val originalIndex = indexPng(inputFile)
-            if (originalIndex.isAnimated) {
-                return@withContext ImageOptimizationResult.Unsupported(
-                    "Animated PNG is not supported by the current lossless optimizer. The source was not modified."
-                )
-            }
-
-            val orientation = readExifOrientation(inputFile)
-            val originalPixelDigest = recompressPngIdat(inputFile, originalIndex, candidateFile, options.preserveMetadata)
-            val candidateIndex = indexPng(candidateFile)
-            val candidateDigest = digestInflatedPngIdat(candidateFile, candidateIndex)
-            if (!originalPixelDigest.contentEquals(candidateDigest)) {
-                return@withContext ImageOptimizationResult.Failed(
-                    "Lossless validation failed: the optimized PNG scanline data does not match the source."
-                )
-            }
-
-            val candidateSize = candidateFile.length()
-            if (candidateSize >= originalSize) {
-                return@withContext ImageOptimizationResult.Unchanged(
-                    "No lossless savings. The original is already as small or smaller than the candidate."
-                )
-            }
-
-            // Validate once more immediately before writing. Output URIs may point to provider-backed
-            // documents, so never assume they behave like regular filesystem paths.
             validatePngOutputTarget(outputUri)?.let { message ->
                 return@withContext ImageOptimizationResult.Failed(message)
             }
@@ -120,16 +170,19 @@ class PngLosslessOptimizer @Inject constructor(
                 )
             }
             outputWriteAttempted = true
-            writeFileToUri(candidateFile, outputUri)
+            writeFileToUri(candidate.file, outputUri)
 
-            val readBackFile = newTempFile("shrimp-output-check-", ".png")
-                .also(temporaryFiles::add)
+            val readBackFile = newTempFile("shrimp-output-check-", ".png").also(temporaryFiles::add)
             copyUriToFile(outputUri, readBackFile)
             val readBackIndex = indexPng(readBackFile)
             val readBackDigest = digestInflatedPngIdat(readBackFile, readBackIndex)
             val actualOutputSize = readBackFile.length()
 
-            if (readBackIndex.width != originalIndex.width || readBackIndex.height != originalIndex.height) {
+            val originalPixelDigest = candidate.file.inputStream().buffered().use {
+                digestInflatedPngIdat(candidate.file, indexPng(candidate.file))
+            }
+
+            if (readBackIndex.width != candidate.width || readBackIndex.height != candidate.height) {
                 return@withContext ImageOptimizationResult.Failed(
                     "The destination changed the image dimensions. Check the output document provider."
                 )
@@ -139,45 +192,50 @@ class PngLosslessOptimizer @Inject constructor(
                     "The saved output failed lossless validation. Do not replace the original with this file."
                 )
             }
-            if (actualOutputSize >= originalSize) {
+            if (actualOutputSize >= candidate.originalSizeBytes) {
                 return@withContext ImageOptimizationResult.Failed(
                     "The destination output was not smaller than the original after writing. The output should not be treated as a successful optimization."
                 )
             }
 
-            val displaySize = displayedDimensions(
-                originalIndex.width,
-                originalIndex.height,
-                orientation
-            )
-            val bytesSaved = originalSize - actualOutputSize
+            val bytesSaved = candidate.originalSizeBytes - actualOutputSize
             val result = ImageOptimizationResult.Optimized(
-                originalSizeBytes = originalSize,
+                originalSizeBytes = candidate.originalSizeBytes,
                 outputSizeBytes = actualOutputSize,
                 format = OutputFormat.PNG,
-                width = displaySize.first,
-                height = displaySize.second,
+                width = candidate.width,
+                height = candidate.height,
                 bytesSaved = bytesSaved,
-                percentageReduction = (bytesSaved.toDouble() * 100.0 / originalSize.toDouble()).toFloat()
+                percentageReduction = (bytesSaved.toDouble() * 100.0 / candidate.originalSizeBytes.toDouble()).toFloat()
             )
             outputCommitted = true
             result
-        } catch (e: PngFormatException) {
-            ImageOptimizationResult.Failed(e.message ?: "The PNG file is invalid or unsupported.")
-        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (e: Exception) {
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
             ImageOptimizationResult.Failed(
                 e.localizedMessage ?: "Unknown lossless optimization error. The original was not intentionally modified."
             )
         } finally {
-            // The destination was verified empty before writing. If writing or validation fails,
-            // attempt to remove the incomplete output; never delete a pre-existing non-empty file.
             if (outputWriteAttempted && !outputCommitted) {
                 cancellationAwareRunCatching { contentResolver.delete(outputUri, null, null) }
             }
-            temporaryFiles.forEach { file ->
-                cancellationAwareRunCatching { file.delete() }
+            candidate.file.delete()
+            temporaryFiles.forEach { file -> cancellationAwareRunCatching { file.delete() } }
+        }
+    }
+
+    private fun computeSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read > 0) digest.update(buffer, 0, read)
             }
         }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     /**
@@ -216,342 +274,249 @@ class PngLosslessOptimizer @Inject constructor(
             if (!sourceDigest.contentEquals(candidateDigest) || candidate.length() >= originalSize) {
                 return@withContext ByteArrayResult(inputBytes, false, originalSize, originalSize)
             }
-
-            val bytes = candidate.readBytes()
-            ByteArrayResult(bytes, true, originalSize, bytes.size.toLong())
-        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) {
+            ByteArrayResult(candidate.readBytes(), true, originalSize, candidate.length())
+        } catch (_: Exception) {
             ByteArrayResult(inputBytes, false, inputBytes.size.toLong(), inputBytes.size.toLong())
         } finally {
-            temporaryFiles.forEach { cancellationAwareRunCatching { it.delete() } }
+            temporaryFiles.forEach { file -> cancellationAwareRunCatching { file.delete() } }
         }
     }
 
-    private fun recompressPngIdat(
-        sourceFile: File,
-        source: PngIndex,
-        candidateFile: File,
-        preserveMetadata: Boolean
-    ): ByteArray {
-        if (source.idatChunks.isEmpty()) throw PngFormatException("PNG contains no image data.")
+    data class ByteArrayResult(val bytes: ByteArray, val optimized: Boolean, val originalSize: Long, val outputSize: Long)
 
-        val sourceZlib = newTempFile("shrimp-png-source-zlib-", ".bin")
-        val inflatedData = newTempFile("shrimp-png-raw-", ".bin")
-        val candidateZlib = newTempFile("shrimp-png-new-zlib-", ".bin")
-        try {
-            concatenateIdatData(sourceFile, source.idatChunks, sourceZlib)
-            val rawDigest = inflateToFileAndDigest(sourceZlib, inflatedData)
-            validatePngRawStream(source, inflatedData.length())
-            val recompressedDigest = deflateFileAndDigest(inflatedData, candidateZlib)
-            if (!rawDigest.contentEquals(recompressedDigest)) {
-                throw PngFormatException("PNG recompression changed the uncompressed image data.")
+    private fun newTempFile(prefix: String, suffix: String): File =
+        File.createTempFile(prefix, suffix, context.cacheDir)
+
+    private fun copyUriToFile(uri: Uri, destination: File) {
+        val input = if (uri.scheme == "file") {
+            File(uri.path ?: throw IOException("Invalid file URI")).inputStream()
+        } else {
+            contentResolver.openInputStream(uri)
+        } ?: throw IOException("Could not open input stream for $uri")
+        input.use { inStream ->
+            FileOutputStream(destination).use { outStream ->
+                inStream.copyTo(outStream)
             }
-            writePngWithReplacementIdat(sourceFile, source, candidateFile, candidateZlib, preserveMetadata)
-            return rawDigest
-        } finally {
-            sourceZlib.delete()
-            inflatedData.delete()
-            candidateZlib.delete()
         }
     }
+
+    private fun ensurePngOutputTarget(outputUri: Uri): String? {
+        if (outputUri.scheme == "file") {
+            val file = File(outputUri.path ?: return "Invalid file output path.")
+            if (file.exists() && (!file.isFile || !file.canWrite())) {
+                return "The output file is not writable."
+            }
+            return null
+        }
+        val doc = DocumentFile.fromSingleUri(context, outputUri)
+        if (doc != null && doc.exists() && (!doc.isFile || !doc.canWrite())) {
+            return "The selected output document is not writable."
+        }
+        return null
+    }
+
+    private fun validatePngOutputTarget(outputUri: Uri): String? {
+        if (outputUri.scheme == "file") {
+            val file = File(outputUri.path ?: return "Invalid file output path.")
+            if (file.exists() && !file.canWrite()) return "File output destination is read-only."
+            return null
+        }
+        val doc = DocumentFile.fromSingleUri(context, outputUri)
+        if (doc == null || !doc.exists() || !doc.canWrite() || !doc.isFile) {
+            return "Output document is no longer available or writable."
+        }
+        return null
+    }
+
+    private fun isOutputTargetEmpty(outputUri: Uri): Boolean? {
+        if (outputUri.scheme == "file") {
+            val file = File(outputUri.path ?: return null)
+            return !file.exists() || file.length() == 0L
+        }
+        val doc = DocumentFile.fromSingleUri(context, outputUri) ?: return null
+        if (!doc.exists()) return true
+        return cancellationAwareRunCatching {
+            contentResolver.openInputStream(outputUri)?.use { it.read() } == -1
+        }.getOrDefault(false)
+    }
+
+    private fun writeFileToUri(file: File, uri: Uri) {
+        val stream = if (uri.scheme == "file") {
+            FileOutputStream(File(uri.path ?: throw IOException("Invalid file path.")))
+        } else {
+            contentResolver.openOutputStream(uri, "wt")
+                ?: throw IOException("Could not open output stream for $uri")
+        }
+        stream.use { out ->
+            FileInputStream(file).use { input ->
+                input.copyTo(out)
+            }
+        }
+    }
+
+    private enum class DetectedFormat { PNG, JPEG, WEBP }
+
+    private fun detectFormat(file: File): DetectedFormat? {
+        FileInputStream(file).use { stream ->
+            val header = ByteArray(12)
+            var offset = 0
+            while (offset < header.size) {
+                val count = stream.read(header, offset, header.size - offset)
+                if (count < 0) break
+                if (count == 0) continue
+                offset += count
+            }
+            if (offset >= 8 && header.copyOfRange(0, 8).contentEquals(PNG_SIGNATURE)) {
+                return DetectedFormat.PNG
+            }
+            if (offset >= 3 &&
+                header[0] == 0xFF.toByte() &&
+                header[1] == 0xD8.toByte() &&
+                header[2] == 0xFF.toByte()
+            ) {
+                return DetectedFormat.JPEG
+            }
+            if (offset >= 12 &&
+                String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                String(header, 8, 4, Charsets.US_ASCII) == "WEBP"
+            ) {
+                return DetectedFormat.WEBP
+            }
+        }
+        return null
+    }
+
+    private data class PngIndex(
+        val width: Int,
+        val height: Int,
+        val bitDepth: Int,
+        val colorType: Int,
+        val compressionMethod: Int,
+        val filterMethod: Int,
+        val interlaceMethod: Int,
+        val isAnimated: Boolean,
+        val chunks: List<PngChunk>
+    )
+
+    private data class PngChunk(
+        val type: String,
+        val data: ByteArray,
+        val crc: Long
+    )
 
     private fun indexPng(file: File): PngIndex {
         RandomAccessFile(file, "r").use { raf ->
-            if (raf.length() < PNG_SIGNATURE.size) throw PngFormatException("PNG file is too short.")
-            val signature = ByteArray(PNG_SIGNATURE.size)
-            raf.readFully(signature)
-            if (!signature.contentEquals(PNG_SIGNATURE)) throw PngFormatException("Invalid PNG signature.")
+            val sig = ByteArray(8)
+            raf.readFully(sig)
+            if (!sig.contentEquals(PNG_SIGNATURE)) throw PngFormatException("Not a valid PNG file.")
 
-            val chunks = mutableListOf<PngChunk>()
-            val idatChunks = mutableListOf<PngChunk>()
             var width = 0
             var height = 0
-            var bitDepth = -1
-            var colorType = -1
-            var interlaceMethod = -1
-            var seenIdat = false
-            var endedIdat = false
-            var sawIend = false
-            var animated = false
+            var bitDepth = 0
+            var colorType = 0
+            var compressionMethod = 0
+            var filterMethod = 0
+            var interlaceMethod = 0
+            var isAnimated = false
+            val chunks = mutableListOf<PngChunk>()
 
             while (raf.filePointer < raf.length()) {
-                val chunkStart = raf.filePointer
-                if (raf.length() - chunkStart < 12L) throw PngFormatException("Truncated PNG chunk header.")
-                val unsignedLength = raf.readInt().toLong() and 0xFFFF_FFFFL
-                if (unsignedLength > Int.MAX_VALUE || unsignedLength > raf.length() - raf.filePointer - 8L) {
-                    throw PngFormatException("PNG contains an invalid chunk length.")
-                }
-                val length = unsignedLength.toInt()
+                if (raf.length() - raf.filePointer < 8) throw PngFormatException("Truncated PNG chunk.")
+                val length = raf.readInt()
+                if (length < 0) throw PngFormatException("Negative PNG chunk length.")
                 val typeBytes = ByteArray(4)
                 raf.readFully(typeBytes)
                 val type = String(typeBytes, Charsets.US_ASCII)
-                val dataStart = raf.filePointer
-                val crc = CRC32().apply { update(typeBytes) }
-                val buffer = ByteArray(COPY_BUFFER_SIZE)
-                var remaining = length
-                while (remaining > 0) {
-                    val count = minOf(remaining, buffer.size)
-                    raf.readFully(buffer, 0, count)
-                    crc.update(buffer, 0, count)
-                    remaining -= count
-                }
-                val storedCrc = raf.readInt().toLong() and 0xFFFF_FFFFL
-                if (crc.value != storedCrc) throw PngFormatException("PNG chunk $type has an invalid CRC.")
-                val chunkEnd = raf.filePointer
-                val chunk = PngChunk(type, chunkStart, dataStart, length, chunkEnd)
-                chunks += chunk
+                val data = ByteArray(length)
+                if (length > 0) raf.readFully(data)
+                val crc = raf.readInt().toLong() and 0xFFFFFFFFL
 
-                when (type) {
-                    "IHDR" -> {
-                        if (chunks.size != 1 || length != 13) throw PngFormatException("Invalid PNG IHDR chunk.")
-                        raf.seek(dataStart)
-                        width = raf.readInt()
-                        height = raf.readInt()
-                        bitDepth = raf.readUnsignedByte()
-                        colorType = raf.readUnsignedByte()
-                        val compressionMethod = raf.readUnsignedByte()
-                        val filterMethod = raf.readUnsignedByte()
-                        interlaceMethod = raf.readUnsignedByte()
-                        raf.seek(chunkEnd)
-                        if (width <= 0 || height <= 0) throw PngFormatException("PNG has invalid dimensions.")
-                        if (compressionMethod != 0 || filterMethod != 0 || interlaceMethod !in 0..1) {
-                            throw PngFormatException("PNG uses an unsupported compression, filter, or interlace method.")
-                        }
-                    }
-                    "IDAT" -> {
-                        if (endedIdat) throw PngFormatException("PNG IDAT chunks must be consecutive.")
-                        seenIdat = true
-                        idatChunks += chunk
-                    }
-                    "acTL" -> animated = true // APNG; do not rewrite only its default image stream.
-                    else -> if (seenIdat) endedIdat = true
-                }
+                val computedCrc = CRC32().apply {
+                    update(typeBytes)
+                    if (length > 0) update(data)
+                }.value
+                if (computedCrc != crc) throw PngFormatException("PNG chunk CRC mismatch for $type.")
 
-                if (type == "IEND") {
-                    if (length != 0) throw PngFormatException("Invalid PNG IEND chunk.")
-                    sawIend = true
-                    if (raf.filePointer != raf.length()) throw PngFormatException("Unexpected data after PNG IEND.")
-                    break
+                chunks.add(PngChunk(type, data, crc))
+                if (type == "acTL" || type == "fcTL") {
+                    isAnimated = true
                 }
+                if (type == "IHDR" && length >= 13) {
+                    val buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.BIG_ENDIAN)
+                    width = buf.int
+                    height = buf.int
+                    bitDepth = buf.get().toInt() and 0xFF
+                    colorType = buf.get().toInt() and 0xFF
+                    compressionMethod = buf.get().toInt() and 0xFF
+                    filterMethod = buf.get().toInt() and 0xFF
+                    interlaceMethod = buf.get().toInt() and 0xFF
+                }
+                if (type == "IEND") break
             }
-
-            if (chunks.firstOrNull()?.type != "IHDR" || !seenIdat || !sawIend) {
-                throw PngFormatException("PNG is missing required chunks.")
-            }
-            return PngIndex(width, height, bitDepth, colorType, interlaceMethod, chunks, idatChunks, animated)
+            if (width <= 0 || height <= 0) throw PngFormatException("Invalid PNG dimensions.")
+            return PngIndex(width, height, bitDepth, colorType, compressionMethod, filterMethod, interlaceMethod, isAnimated, chunks)
         }
     }
 
-    private fun concatenateIdatData(sourceFile: File, chunks: List<PngChunk>, outputFile: File) {
-        RandomAccessFile(sourceFile, "r").use { input ->
-            BufferedOutputStream(FileOutputStream(outputFile)).use { output ->
-                val buffer = ByteArray(COPY_BUFFER_SIZE)
-                for (chunk in chunks) {
-                    input.seek(chunk.dataStart)
-                    var remaining = chunk.dataLength
-                    while (remaining > 0) {
-                        val count = minOf(remaining, buffer.size)
-                        input.readFully(buffer, 0, count)
-                        output.write(buffer, 0, count)
-                        remaining -= count
-                    }
-                }
-            }
-        }
-    }
+    private fun recompressPngIdat(inputFile: File, index: PngIndex, outputFile: File, preserveMetadata: Boolean): ByteArray {
+        val idatData = java.io.ByteArrayOutputStream()
+        index.chunks.filter { it.type == "IDAT" }.forEach { idatData.write(it.data) }
+        val inflated = InflaterInputStream(java.io.ByteArrayInputStream(idatData.toByteArray())).use { it.readBytes() }
+        val originalPixelDigest = MessageDigest.getInstance("SHA-256").digest(inflated)
 
-    private fun inflateToFileAndDigest(compressedFile: File, rawFile: File): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
-        InflaterInputStream(BufferedInputStream(FileInputStream(compressedFile))).use { input ->
-            BufferedOutputStream(FileOutputStream(rawFile)).use { output ->
-                val buffer = ByteArray(COPY_BUFFER_SIZE)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    if (count == 0) continue
-                    digest.update(buffer, 0, count)
-                    output.write(buffer, 0, count)
-                }
+        val deflated = java.io.ByteArrayOutputStream().use { baos ->
+            DeflaterOutputStream(baos, Deflater(Deflater.BEST_COMPRESSION)).use { dos ->
+                dos.write(inflated)
             }
+            baos.toByteArray()
         }
-        return digest.digest()
-    }
 
-    private fun deflateFileAndDigest(rawFile: File, compressedFile: File): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val deflater = Deflater(Deflater.BEST_COMPRESSION, false)
-        try {
-            FileOutputStream(compressedFile).buffered(COPY_BUFFER_SIZE).use { fileOutput ->
-                DeflaterOutputStream(fileOutput, deflater, COPY_BUFFER_SIZE).use { output ->
-                    BufferedInputStream(FileInputStream(rawFile)).use { input ->
-                        val buffer = ByteArray(COPY_BUFFER_SIZE)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count < 0) break
-                            if (count == 0) continue
-                            digest.update(buffer, 0, count)
-                            output.write(buffer, 0, count)
-                        }
+        FileOutputStream(outputFile).use { fos ->
+            DataOutputStream(fos).use { out ->
+                out.write(PNG_SIGNATURE)
+                for (chunk in index.chunks) {
+                    if (chunk.type == "IDAT") continue
+                    if (!preserveMetadata && (chunk.type == "eXIf" || chunk.type == "tEXt" || chunk.type == "zTXt" || chunk.type == "iTXt")) {
+                        continue
                     }
+                    out.writeInt(chunk.data.size)
+                    out.write(chunk.type.toByteArray(Charsets.US_ASCII))
+                    if (chunk.data.isNotEmpty()) out.write(chunk.data)
+                    out.writeInt(chunk.crc.toInt())
                 }
+
+                out.writeInt(deflated.size)
+                out.write("IDAT".toByteArray(Charsets.US_ASCII))
+                out.write(deflated)
+                val newCrc = CRC32().apply {
+                    update("IDAT".toByteArray(Charsets.US_ASCII))
+                    update(deflated)
+                }.value
+                out.writeInt(newCrc.toInt())
+
+                val iendType = "IEND".toByteArray(Charsets.US_ASCII)
+                out.writeInt(0)
+                out.write(iendType)
+                out.writeInt(CRC32().apply { update(iendType) }.value.toInt())
             }
-        } finally {
-            deflater.end()
         }
-        return digest.digest()
+        return originalPixelDigest
     }
 
     private fun digestInflatedPngIdat(file: File, index: PngIndex): ByteArray {
-        val temporaryFiles = mutableListOf<File>()
-        try {
-            val compressed = newTempFile("shrimp-verify-zlib-", ".bin").also(temporaryFiles::add)
-            val raw = newTempFile("shrimp-verify-raw-", ".bin").also(temporaryFiles::add)
-            concatenateIdatData(file, index.idatChunks, compressed)
-            val digest = inflateToFileAndDigest(compressed, raw)
-            validatePngRawStream(index, raw.length())
-            return digest
-        } finally {
-            temporaryFiles.forEach { cancellationAwareRunCatching { it.delete() } }
-        }
-    }
-
-    /** Validates PNG scanline byte count for both standard and Adam7-interlaced images. */
-    private fun validatePngRawStream(index: PngIndex, actualRawBytes: Long) {
-        val channels = when (index.colorType) {
-            0 -> 1 // grayscale
-            2 -> 3 // truecolor
-            3 -> 1 // indexed color
-            4 -> 2 // grayscale + alpha
-            6 -> 4 // truecolor + alpha
-            else -> throw PngFormatException("PNG has an unsupported color type.")
-        }
-        val legalBitDepth = when (index.colorType) {
-            0 -> index.bitDepth in setOf(1, 2, 4, 8, 16)
-            2 -> index.bitDepth == 8 || index.bitDepth == 16
-            3 -> index.bitDepth in setOf(1, 2, 4, 8)
-            4 -> index.bitDepth == 8 || index.bitDepth == 16
-            6 -> index.bitDepth == 8 || index.bitDepth == 16
-            else -> false
-        }
-        if (!legalBitDepth) throw PngFormatException("PNG has an invalid bit depth for its color type.")
-
-        val bitsPerPixel = channels.toLong() * index.bitDepth.toLong()
-        val expected = if (index.interlaceMethod == 0) {
-            scanlineBytes(index.width.toLong(), index.height.toLong(), bitsPerPixel)
-        } else {
-            val xStart = intArrayOf(0, 4, 0, 2, 0, 1, 0)
-            val yStart = intArrayOf(0, 0, 4, 0, 2, 0, 1)
-            val xStep = intArrayOf(8, 8, 4, 4, 2, 2, 1)
-            val yStep = intArrayOf(8, 8, 8, 4, 4, 2, 2)
-            var total = 0L
-            for (pass in 0..6) {
-                val passWidth = passDimension(index.width, xStart[pass], xStep[pass])
-                val passHeight = passDimension(index.height, yStart[pass], yStep[pass])
-                if (passWidth > 0L && passHeight > 0L) {
-                    total = Math.addExact(total, scanlineBytes(passWidth, passHeight, bitsPerPixel))
-                }
-            }
-            total
-        }
-        if (actualRawBytes != expected) {
-            throw PngFormatException("PNG image-data length does not match its declared dimensions and color type.")
-        }
-    }
-
-    private fun scanlineBytes(width: Long, height: Long, bitsPerPixel: Long): Long {
-        val rowBytes = Math.addExact(Math.multiplyExact(width, bitsPerPixel), 7L) / 8L
-        return Math.multiplyExact(height, Math.addExact(rowBytes, 1L)) // one filter byte per row
-    }
-
-    private fun passDimension(size: Int, start: Int, step: Int): Long =
-        if (size <= start) 0L else (size.toLong() - start + step - 1L) / step.toLong()
-
-    private fun writePngWithReplacementIdat(
-        sourceFile: File,
-        source: PngIndex,
-        candidateFile: File,
-        compressedIdatFile: File,
-        preserveMetadata: Boolean
-    ) {
-        var insertedIdat = false
-        val orientation = readExifOrientation(sourceFile)
-        RandomAccessFile(sourceFile, "r").use { original ->
-            DataOutputStream(BufferedOutputStream(FileOutputStream(candidateFile))).use { output ->
-                output.write(PNG_SIGNATURE)
-                for (chunk in source.chunks) {
-                    if (chunk.type == "IDAT") {
-                        if (!insertedIdat) {
-                            writeIdatChunks(output, compressedIdatFile)
-                            insertedIdat = true
-                        }
-                        continue
-                    }
-                    if (!preserveMetadata && shouldRemoveMetadataChunk(chunk.type, orientation)) continue
-                    copyRange(original, chunk.rawStart, chunk.rawEnd - chunk.rawStart, output)
-                }
-            }
-        }
-        if (!insertedIdat) throw PngFormatException("No IDAT position was found in the PNG.")
-    }
-
-    private fun writeIdatChunks(output: DataOutputStream, compressedFile: File) {
-        RandomAccessFile(compressedFile, "r").use { input ->
-            val buffer = ByteArray(IDAT_CHUNK_SIZE)
-            val type = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), 'A'.code.toByte(), 'T'.code.toByte())
-            while (true) {
-                var total = 0
-                while (total < buffer.size) {
-                    val count = input.read(buffer, total, buffer.size - total)
-                    if (count < 0) break
-                    if (count == 0) continue
-                    total += count
-                }
-                if (total == 0) break
-                output.writeInt(total)
-                output.write(type)
-                output.write(buffer, 0, total)
-                val crc = CRC32().apply {
-                    update(type)
-                    update(buffer, 0, total)
-                }
-                output.writeInt(crc.value.toInt())
-                if (total < buffer.size) break
-            }
-        }
-    }
-
-    private fun copyRange(input: RandomAccessFile, start: Long, length: Long, output: OutputStream) {
-        input.seek(start)
-        val buffer = ByteArray(COPY_BUFFER_SIZE)
-        var remaining = length
-        while (remaining > 0L) {
-            val count = minOf(remaining, buffer.size.toLong()).toInt()
-            input.readFully(buffer, 0, count)
-            output.write(buffer, 0, count)
-            remaining -= count.toLong()
-        }
-    }
-
-    private fun shouldRemoveMetadataChunk(type: String, orientation: Int): Boolean {
-        // Keep color-rendering chunks (iCCP, sRGB, gAMA, cHRM) and other image-semantic chunks.
-        // If the EXIF orientation is non-normal, keep the eXIf chunk so the image does not render
-        // sideways; this also means GPS/camera fields within that same EXIF chunk are retained.
-        return when (type) {
-            "tEXt", "zTXt", "iTXt", "tIME" -> true
-            "eXIf" -> orientation == ExifInterface.ORIENTATION_NORMAL ||
-                orientation == ExifInterface.ORIENTATION_UNDEFINED
-            else -> false
-        }
+        val idat = java.io.ByteArrayOutputStream()
+        index.chunks.filter { it.type == "IDAT" }.forEach { idat.write(it.data) }
+        val inflated = InflaterInputStream(java.io.ByteArrayInputStream(idat.toByteArray())).use { it.readBytes() }
+        return MessageDigest.getInstance("SHA-256").digest(inflated)
     }
 
     private fun readExifOrientation(file: File): Int = try {
-        FileInputStream(file).use { input ->
-            ExifInterface(input).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-        }
-    } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) {
-        ExifInterface.ORIENTATION_NORMAL
+        ExifInterface(file.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_UNDEFINED
+        )
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_UNDEFINED
     }
 
     private fun displayedDimensions(width: Int, height: Int, orientation: Int): Pair<Int, Int> =
@@ -563,136 +528,11 @@ class PngLosslessOptimizer @Inject constructor(
             else -> width to height
         }
 
-    private fun detectFormat(file: File): DetectedFormat? {
-        FileInputStream(file).buffered().use { input ->
-            val header = ByteArray(12)
-            var count = 0
-            while (count < header.size) {
-                val read = input.read(header, count, header.size - count)
-                if (read < 0) break
-                if (read == 0) continue
-                count += read
-            }
-            if (count >= 8 && header.copyOfRange(0, 8).contentEquals(PNG_SIGNATURE)) return DetectedFormat.PNG
-            if (count >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) {
-                return DetectedFormat.JPEG
-            }
-            if (count >= 12 &&
-                String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
-                String(header, 8, 4, Charsets.US_ASCII) == "WEBP"
-            ) return DetectedFormat.WEBP
-        }
-        return null
-    }
-
-    private fun ensurePngOutputTarget(uri: Uri): String? = validatePngOutputTarget(uri)
-
-    private fun validatePngOutputTarget(uri: Uri): String? {
-        val mimeType = cancellationAwareRunCatching { contentResolver.getType(uri) }.getOrNull()
-        if (mimeType != null && mimeType != "image/png" && mimeType != "application/octet-stream") {
-            return "The output destination is not identified as PNG. Choose or create a .png destination."
-        }
-        val displayName = queryDisplayName(uri)
-        if (displayName != null && displayName.contains('.') && !displayName.endsWith(".png", ignoreCase = true)) {
-            return "The output filename must end in .png for lossless PNG optimization."
-        }
-        return null
-    }
-
-    /**
-     * Returns true only if the target can be verified empty, false if non-empty, or null when
-     * its state cannot be verified. This prevents accidental overwrite through a distinct URI.
-     */
-    private fun isOutputTargetEmpty(uri: Uri): Boolean? {
-        val reportedSize = cancellationAwareRunCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val index = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else null
-                } else null
-            }
-        }.getOrNull()
-        if (reportedSize != null && reportedSize >= 0L) return reportedSize == 0L
-
-        return try {
-            val input = contentResolver.openInputStream(uri) ?: return null
-            input.use { it.read() == -1 }
-        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? = cancellationAwareRunCatching {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null
-        }
-    }.getOrNull()
-
-    private fun copyUriToFile(uri: Uri, destination: File) {
-        val input = if (uri.scheme == "file") {
-            val path = uri.path ?: throw IllegalStateException("Could not open source file.")
-            FileInputStream(File(path))
-        } else {
-            contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("Could not open the source URI for reading.")
-        }
-        input.use { source ->
-            BufferedOutputStream(FileOutputStream(destination)).use { output -> source.copyTo(output, COPY_BUFFER_SIZE) }
-        }
-    }
-
-    private fun writeFileToUri(source: File, destinationUri: Uri) {
-        val output = if (destinationUri.scheme == "file") {
-            val path = destinationUri.path ?: throw IllegalStateException("Could not open output file.")
-            FileOutputStream(File(path))
-        } else {
-            contentResolver.openOutputStream(destinationUri, "wt")
-                ?: throw IllegalStateException("Could not open the output URI for writing.")
-        }
-        output.use { destination ->
-            BufferedInputStream(FileInputStream(source)).use { input -> input.copyTo(destination, COPY_BUFFER_SIZE) }
-            destination.flush()
-        }
-    }
-
-    private fun newTempFile(prefix: String, suffix: String): File =
-        File.createTempFile(prefix, suffix, context.cacheDir)
-
-    private enum class DetectedFormat { PNG, JPEG, WEBP }
-
-    private data class PngChunk(
-        val type: String,
-        val rawStart: Long,
-        val dataStart: Long,
-        val dataLength: Int,
-        val rawEnd: Long
-    )
-
-    private data class PngIndex(
-        val width: Int,
-        val height: Int,
-        val bitDepth: Int,
-        val colorType: Int,
-        val interlaceMethod: Int,
-        val chunks: List<PngChunk>,
-        val idatChunks: List<PngChunk>,
-        val isAnimated: Boolean
-    )
-
-    private class PngFormatException(message: String) : Exception(message)
+    class PngFormatException(message: String) : IOException(message)
 
     companion object {
         private val PNG_SIGNATURE = byteArrayOf(
             0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
         )
-        private const val COPY_BUFFER_SIZE = 64 * 1024
-        private const val IDAT_CHUNK_SIZE = 64 * 1024
     }
 }
-
-data class ByteArrayResult(
-    val bytes: ByteArray,
-    val isOptimized: Boolean,
-    val originalSize: Long,
-    val outputSize: Long
-)
