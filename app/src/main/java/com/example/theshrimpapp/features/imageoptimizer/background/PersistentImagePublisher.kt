@@ -35,25 +35,44 @@ class PersistentImagePublisher @Inject constructor(
     /** On user cancellation after a process restart, record already-written outputs without creating new ones. */
     suspend fun recover(job: BatchJob, item: BatchItem, candidate: File): BatchItem? =
         withContext(Dispatchers.IO) {
-            if (item.state != "PREPARED" || !candidate.exists() || candidate.length() != item.outputBytes) return@withContext null
+            if ((item.state != "PREPARED" && item.state != "RUNNING") || !candidate.exists() || candidate.length() != item.outputBytes) return@withContext null
             try {
+                val expected = candidate.inputStream().use { fingerprint(it) }
+                val expectedHex = expected.second.toHex()
+
                 if (job.destinationMode == OutputDestinationMode.REPLACE_ORIGINAL.name) {
-                    val targetUri = item.originalUri.toUri()
-                    val expected = candidate.inputStream().use { fingerprint(it) }
-                    val actual = resolver.openInputStream(targetUri)?.use { fingerprint(it) }
+                    val treeUriStr = item.sourceTreeUri ?: job.sourceTree ?: job.outputTree
                         ?: return@withContext null
-                    if (actual.first == expected.first && actual.second.contentEquals(expected.second)) {
-                        val saved = item.copy(
-                            state = "SAVED",
-                            outputUri = targetUri.toString(),
-                            outputName = item.name ?: "original",
-                            outputBytes = actual.first
-                        )
-                        withContext(NonCancellable) { dao.updateItem(saved) }
-                        return@withContext saved
+                    val parentDir = DocumentFile.fromTreeUri(context, treeUriStr.toUri())
+                        ?: return@withContext null
+
+                    val targetDoc = item.targetUri?.let { DocumentFile.fromSingleUri(context, it.toUri()) }
+                        ?.takeIf { it.exists() }
+
+                    if (targetDoc != null) {
+                        val actual = resolver.openInputStream(targetDoc.uri)?.use { fingerprint(it) }
+                        if (actual != null && actual.first == expected.first && actual.second.contentEquals(expected.second)) {
+                            val origName = item.name ?: "image"
+                            val originalDoc = parentDir.findFile(origName)
+                                ?: DocumentFile.fromSingleUri(context, item.originalUri.toUri())
+                            if (originalDoc != null && originalDoc.exists() && !sameDocument(originalDoc.uri, targetDoc.uri)) {
+                                originalDoc.delete()
+                            }
+                            val saved = item.copy(
+                                state = "SAVED",
+                                publicationPhase = "SOURCE_REMOVED",
+                                outputUri = targetDoc.uri.toString(),
+                                outputName = targetDoc.name ?: origName,
+                                outputBytes = actual.first,
+                                candidateDigest = expectedHex
+                            )
+                            withContext(NonCancellable) { dao.updateItem(saved) }
+                            return@withContext saved
+                        }
                     }
                     return@withContext null
                 }
+
                 val known =
                     item.outputUri?.let { DocumentFile.fromSingleUri(context, it.toUri()) }
                 val treeUriStr = item.sourceTreeUri ?: job.outputTree ?: job.sourceTree
@@ -68,7 +87,6 @@ class PersistentImagePublisher @Inject constructor(
                     )
                     ?: return@withContext null
                 if (sameDocument(document.uri, item.originalUri.toUri())) return@withContext null
-                val expected = candidate.inputStream().use { fingerprint(it) }
                 val actual = resolver.openInputStream(document.uri)?.use { fingerprint(it) }
                     ?: return@withContext null
                 if (actual.first != expected.first || !actual.second.contentEquals(expected.second)) {
@@ -78,8 +96,10 @@ class PersistentImagePublisher @Inject constructor(
                 }
                 val saved = item.copy(
                     state = "SAVED",
+                    publicationPhase = "VERIFIED",
                     outputUri = document.uri.toString(),
-                    outputName = document.name ?: reservedName(job, item)
+                    outputName = document.name ?: reservedName(job, item),
+                    candidateDigest = expectedHex
                 )
                 withContext(NonCancellable) { dao.updateItem(saved) }
                 saved
@@ -94,9 +114,15 @@ class PersistentImagePublisher @Inject constructor(
         withContext(Dispatchers.IO) {
             check(candidate.exists() && candidate.length() == item.outputBytes && item.outputBytes > 0) { "Prepared candidate is missing or invalid." }
             val expected = candidate.inputStream().use { fingerprint(it) }
+            val expectedHex = expected.second.toHex()
 
             if (job.destinationMode == OutputDestinationMode.REPLACE_ORIGINAL.name) {
-                val targetUri = item.originalUri.toUri()
+                val treeUriStr = item.sourceTreeUri ?: job.sourceTree ?: job.outputTree
+                    ?: throw IOException("Source parent folder missing.")
+                val parentDir = DocumentFile.fromTreeUri(context, treeUriStr.toUri())
+                    ?: throw IOException("Source parent folder unavailable.")
+                check(parentDir.isDirectory && parentDir.canWrite()) { "Source parent folder write access revoked." }
+
                 val ext = item.details(job.options().processingMode).format.extension
                 val mime = when (ext) {
                     ".jpg" -> "image/jpeg"
@@ -106,62 +132,82 @@ class PersistentImagePublisher @Inject constructor(
 
                 val origName = item.name ?: "image"
                 val stem = origName.substringBeforeLast('.')
-                val targetName = "$stem$ext"
-                val isSameFormat = origName.equals(targetName, ignoreCase = true)
+                val desiredTargetName = "$stem$ext"
+                val isSameFormat = origName.equals(desiredTargetName, ignoreCase = true)
 
-                val checkpoint = item.copy(
-                    outputUri = targetUri.toString(),
-                    outputName = origName
+                val existingDocs = parentDir.listFiles()
+                val existingNames = existingDocs.mapNotNull { it.name }.toSet()
+
+                val reservedDoc = item.targetUri?.let { DocumentFile.fromSingleUri(context, it.toUri()) }?.takeIf { it.exists() }
+                val targetDoc = reservedDoc ?: run {
+                    val targetName = if (isSameFormat) {
+                        val namesWithoutOriginal = existingNames - origName
+                        optimizedOutputName(origName, ext, namesWithoutOriginal)
+                    } else {
+                        optimizedOutputName(origName, ext, existingNames)
+                    }
+                    parentDir.createFile(mime, targetName)
+                        ?: throw IOException("Could not create target document $targetName in source folder.")
+                }
+
+                check(!sameDocument(targetDoc.uri, item.originalUri.toUri())) {
+                    "Target document matches original document URI."
+                }
+
+                val reservedCheckpoint = item.copy(
+                    targetUri = targetDoc.uri.toString(),
+                    targetName = targetDoc.name,
+                    publicationPhase = "TARGET_RESERVED",
+                    candidateDigest = expectedHex
                 )
-                withContext(NonCancellable) { dao.updateItem(checkpoint) }
+                withContext(NonCancellable) { dao.updateItem(reservedCheckpoint) }
+
+                val writingCheckpoint = reservedCheckpoint.copy(publicationPhase = "WRITE_STARTED")
+                withContext(NonCancellable) { dao.updateItem(writingCheckpoint) }
 
                 return@withContext withContext(NonCancellable) {
                     try {
-                        val treeUriStr = item.sourceTreeUri ?: job.sourceTree ?: job.outputTree
-                        val parentDir =
-                            treeUriStr?.let { DocumentFile.fromTreeUri(context, it.toUri()) }
-                        val originalDoc =
-                            parentDir?.findFile(origName) ?: DocumentFile.fromSingleUri(
-                                context,
-                                targetUri
-                            )
-
-                        val finalDoc: DocumentFile
-                        if (parentDir != null && parentDir.canWrite()) {
-                            if (!isSameFormat && originalDoc != null && originalDoc.exists()) {
-                                originalDoc.delete()
-                            }
-                            finalDoc = if (!isSameFormat) {
-                                parentDir.createFile(mime, targetName)
-                                    ?: throw IOException("Could not create $targetName in source folder.")
-                            } else {
-                                originalDoc ?: throw IOException("Original file unavailable.")
-                            }
-                        } else {
-                            finalDoc = originalDoc ?: DocumentFile.fromSingleUri(context, targetUri)
-                                    ?: throw IOException("Original file is unavailable.")
+                        PerformanceTracker.trackStage(PerformanceStage.PUBLICATION_COPY) {
+                            resolver.openOutputStream(targetDoc.uri, "wt")?.use { out ->
+                                candidate.inputStream().use { input ->
+                                    val copied = input.copyTo(out)
+                                    PerformanceTracker.incrementCounter(PerformanceCounter.BYTES_WRITTEN, copied)
+                                }
+                            } ?: throw IOException("Cannot write to target document.")
                         }
 
-                        val outStream = resolver.openOutputStream(finalDoc.uri, "wt")
-                            ?: throw IOException("Original file is read-only or inaccessible.")
-                        outStream.use { out ->
-                            candidate.inputStream().use { it.copyTo(out) }
-                        }
-                        val actual = resolver.openInputStream(finalDoc.uri)?.use { fingerprint(it) }
-                            ?: throw IOException("Cannot verify updated original file.")
+                        val actual = resolver.openInputStream(targetDoc.uri)?.use { fingerprint(it) }
+                            ?: throw IOException("Cannot verify written target document.")
                         check(actual.first == expected.first && actual.second.contentEquals(expected.second)) {
-                            "Output verification failed after replacing original file."
+                            "Target document verification failed after write."
                         }
 
-                        checkpoint.copy(
+                        val verifiedCheckpoint = writingCheckpoint.copy(publicationPhase = "VERIFIED")
+                        dao.updateItem(verifiedCheckpoint)
+
+                        val originalDoc = parentDir.findFile(origName)
+                            ?: DocumentFile.fromSingleUri(context, item.originalUri.toUri())
+                        if (originalDoc != null && originalDoc.exists() && !sameDocument(originalDoc.uri, targetDoc.uri)) {
+                            val deleted = originalDoc.delete()
+                            if (!deleted) {
+                                dao.updateItem(verifiedCheckpoint.copy(reason = "Output created and verified, but original file deletion failed."))
+                                throw IOException("Could not delete original document after target verification.")
+                            }
+                        }
+
+                        val removedCheckpoint = verifiedCheckpoint.copy(
                             state = "SAVED",
-                            outputUri = finalDoc.uri.toString(),
-                            outputName = finalDoc.name ?: targetName,
+                            publicationPhase = "SOURCE_REMOVED",
+                            outputUri = targetDoc.uri.toString(),
+                            outputName = targetDoc.name ?: desiredTargetName,
                             outputBytes = actual.first
-                        ).also { dao.updateItem(it) }
+                        )
+                        dao.updateItem(removedCheckpoint)
+                        removedCheckpoint
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
+                        try { targetDoc.delete() } catch (_: Exception) {}
                         throw IOException("Could not replace original: ${e.localizedMessage}", e)
                     }
                 }
@@ -227,8 +273,10 @@ class PersistentImagePublisher @Inject constructor(
                     ) {
                         return@withContext item.copy(
                             state = "SAVED",
+                            publicationPhase = "VERIFIED",
                             outputUri = document.uri.toString(),
-                            outputName = document.name ?: name
+                            outputName = document.name ?: name,
+                            candidateDigest = expectedHex
                         )
                     }
                     // Only the exact recorded partial document may be replaced. Unknown collisions fail safely.
@@ -244,15 +292,23 @@ class PersistentImagePublisher @Inject constructor(
                         "Provider returned an unsafe replacement document."
                     }
                     checkpoint = item.copy(
+                        targetUri = replacement.uri.toString(),
+                        targetName = replacement.name ?: name,
                         outputUri = replacement.uri.toString(),
-                        outputName = replacement.name ?: name
+                        outputName = replacement.name ?: name,
+                        publicationPhase = "TARGET_RESERVED",
+                        candidateDigest = expectedHex
                     )
                     withContext(NonCancellable) { dao.updateItem(checkpoint) }
                     replacement
                 } else {
                     checkpoint = item.copy(
+                        targetUri = document.uri.toString(),
+                        targetName = name,
                         outputUri = document.uri.toString(),
-                        outputName = name
+                        outputName = name,
+                        publicationPhase = "TARGET_RESERVED",
+                        candidateDigest = expectedHex
                     )
                     withContext(NonCancellable) { dao.updateItem(checkpoint) }
                     document
@@ -261,6 +317,9 @@ class PersistentImagePublisher @Inject constructor(
             // Complete write + validation + DB commit as one interruption-safe section.
             withContext(NonCancellable) {
                 try {
+                    val writingCheckpoint = checkpoint.copy(publicationPhase = "WRITE_STARTED")
+                    dao.updateItem(writingCheckpoint)
+
                     PerformanceTracker.trackStage(PerformanceStage.PUBLICATION_COPY) {
                         resolver.openOutputStream(output.uri, "wt")
                             ?.use { out ->
@@ -277,8 +336,15 @@ class PersistentImagePublisher @Inject constructor(
                     val actual = resolver.openInputStream(output.uri)?.use { fingerprint(it) }
                         ?: throw IOException("Cannot verify output.")
                     check(actual.first == expected.first && actual.second.contentEquals(expected.second)) { "Output verification failed." }
-                    checkpoint.copy(state = "SAVED", outputBytes = actual.first)
-                        .also { dao.updateItem(it) }
+                    val saved = writingCheckpoint.copy(
+                        state = "SAVED",
+                        publicationPhase = "VERIFIED",
+                        outputUri = output.uri.toString(),
+                        outputName = output.name ?: checkpoint.outputName,
+                        outputBytes = actual.first
+                    )
+                    dao.updateItem(saved)
+                    saved
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -329,4 +395,6 @@ class PersistentImagePublisher @Inject constructor(
             false
         }
     }
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 }

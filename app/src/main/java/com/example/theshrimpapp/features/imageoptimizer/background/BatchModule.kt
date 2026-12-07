@@ -17,7 +17,7 @@ object BatchModule {
     @Singleton
     fun database(@ApplicationContext context: Context): BatchDatabase =
         Room.databaseBuilder(context, BatchDatabase::class.java, "batches.db")
-            .addMigrations(MIGRATION_5_6)
+            .addMigrations(MIGRATION_5_6, MIGRATION_6_7)
             .fallbackToDestructiveMigration(true)
             .build()
 

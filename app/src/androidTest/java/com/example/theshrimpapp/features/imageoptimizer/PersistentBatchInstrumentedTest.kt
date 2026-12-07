@@ -51,7 +51,7 @@ class PersistentBatchInstrumentedTest {
     }
     @After fun cleanup() {
         database.close(); target.deleteDatabase(dbName)
-        repository.cleanup(id); root.deleteRecursively()
+        runBlocking { repository.cleanup(id) }; root.deleteRecursively()
     }
 
     private val processor = object : ImageProcessor {
@@ -190,5 +190,79 @@ class PersistentBatchInstrumentedTest {
 
         val rootOutput = File(root, "photo.webp")
         assertFalse("Output webp must not be placed in parent root folder", rootOutput.exists())
+    }
+
+    @Test fun sameFormatReplacementCreatesNewTargetAndDeletesOriginalWithoutDirectInPlaceOverwrite() = runBlocking {
+        val originalFile = File(root, "sample.png").apply { writeBytes(ByteArray(20) { 5 }) }
+        val fileUri = "content://com.example.theshrimpapp.test.save/tree/root/document/sample.png"
+
+        val job = BatchJob(
+            id,
+            sourceTree = tree.toString(),
+            destinationMode = OutputDestinationMode.REPLACE_ORIGINAL.name,
+            format = OutputFormat.PNG.name
+        )
+        val item = BatchItem(
+            id,
+            0,
+            fileUri,
+            "sample.png",
+            sourceTreeUri = tree.toString(),
+            originalBytes = 20
+        )
+        repository.dao.create(job, listOf(item))
+
+        val pngProcessor = object : ImageProcessor {
+            override suspend fun process(inputUri: Uri, outputUri: Uri, options: ImageProcessingOptions): ImageProcessingResult {
+                calls.incrementAndGet()
+                File(requireNotNull(outputUri.path)).writeBytes(payload)
+                return ImageProcessingResult.Success(20, 4, OutputFormat.PNG, 1, 1, 16, 80f, options.processingMode)
+            }
+        }
+
+        assertEquals(ListenableWorker.Result.success(), worker(pngProcessor).doWork())
+
+        assertFalse("Original sample.png should be deleted", originalFile.exists())
+        val outputFiles = root.listFiles()?.filter { it.name.startsWith("sample") } ?: emptyList()
+        assertEquals(1, outputFiles.size)
+        val outputFile = outputFiles.single()
+        assertArrayEquals(payload, outputFile.readBytes())
+        assertEquals("SAVED", repository.dao.items(id).single().state)
+        assertEquals("SOURCE_REMOVED", repository.dao.items(id).single().publicationPhase)
+    }
+
+    @Test fun recoveryFromVerifiedPhaseDeletesOriginalAndFinalizesSaved() = runBlocking {
+        val originalFile = File(root, "photo.jpg").apply { writeBytes(ByteArray(20) { 7 }) }
+        val targetFile = File(root, "photo.webp").apply { writeBytes(payload) }
+
+        val job = BatchJob(
+            id,
+            sourceTree = tree.toString(),
+            destinationMode = OutputDestinationMode.REPLACE_ORIGINAL.name,
+            format = OutputFormat.WEBP_LOSSY.name
+        )
+        val item = BatchItem(
+            id, 0,
+            originalUri = "content://com.example.theshrimpapp.test.save/tree/root/document/photo.jpg",
+            inputUri = "content://com.example.theshrimpapp.test.save/tree/root/document/photo.jpg",
+            name = "photo.jpg",
+            sourceTreeUri = tree.toString(),
+            state = "PREPARED",
+            publicationPhase = "VERIFIED",
+            targetUri = "content://com.example.theshrimpapp.test.save/tree/root/document/photo.webp",
+            targetName = "photo.webp",
+            originalBytes = 20, outputBytes = 4, width = 1, height = 1, format = OutputFormat.WEBP_LOSSY.name
+        )
+        repository.dao.create(job, listOf(item))
+        repository.candidate(id, 0).writeBytes(payload)
+
+        val publisher = PersistentImagePublisher(context, repository.dao)
+        val recovered = publisher.recover(job, item, repository.candidate(id, 0))
+
+        assertNotNull(recovered)
+        assertEquals("SAVED", recovered?.state)
+        assertEquals("SOURCE_REMOVED", recovered?.publicationPhase)
+        assertFalse("Original file photo.jpg should be deleted during recovery", originalFile.exists())
+        assertTrue("Target file photo.webp should exist", targetFile.exists())
     }
 }

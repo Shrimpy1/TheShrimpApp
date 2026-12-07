@@ -152,12 +152,15 @@ class ImageBatchWorker @AssistedInject constructor(
                 }
             }
             val saved = publisher.publish(job, item, candidate)
-            withContext(NonCancellable) { dao.updateItem(saved) }
             candidate.delete()
             return saved
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val latestItem = dao.items(job.id).find { it.position == item.position } ?: item
+            if (latestItem.publicationPhase in listOf("WRITE_STARTED", "VERIFIED", "TARGET_RESERVED")) {
+                throw e
+            }
             val failed = item.copy(
                 state = "FAILED",
                 reason = e.localizedMessage ?: "Input is inaccessible or processing failed."

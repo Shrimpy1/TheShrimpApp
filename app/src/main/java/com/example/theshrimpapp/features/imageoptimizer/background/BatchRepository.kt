@@ -249,8 +249,14 @@ class BatchRepository @Inject constructor(
         dao.cancel(id); enqueue(id)
     }
 
-    fun cleanup(id: String) {
-        directory(id).deleteRecursively()
+    suspend fun cleanup(id: String) = withContext(Dispatchers.IO) {
+        val items = dao.items(id)
+        val hasPendingPublication = items.any {
+            it.publicationPhase in listOf("TARGET_RESERVED", "WRITE_STARTED", "VERIFIED")
+        }
+        if (!hasPendingPublication) {
+            directory(id).deleteRecursively()
+        }
     }
 
     fun cleanupStaleCache() {

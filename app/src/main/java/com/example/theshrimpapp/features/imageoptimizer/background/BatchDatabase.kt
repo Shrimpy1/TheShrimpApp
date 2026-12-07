@@ -101,7 +101,11 @@ data class BatchItem(
     val outputBytes: Long = 0,
     val width: Int = 0, val height: Int = 0,
     val format: String? = null,
-    val reason: String? = null
+    val reason: String? = null,
+    val publicationPhase: String = "NONE",
+    val targetUri: String? = null,
+    val targetName: String? = null,
+    val candidateDigest: String? = null
 ) {
     val terminal: Boolean get() = state in listOf("SAVED", "UNCHANGED", "FAILED", "CANCELLED")
     fun details(mode: ProcessingMode) = ImageProcessingResult.Success(
@@ -110,10 +114,12 @@ data class BatchItem(
         if (originalBytes > 0) 100f * (originalBytes - outputBytes) / originalBytes else 0f, mode
     )
 
-    fun prepared(details: ImageProcessingResult.Success) = copy(
+    fun prepared(details: ImageProcessingResult.Success, digest: String? = null) = copy(
         state = "PREPARED",
+        publicationPhase = "READY",
         originalBytes = details.originalSizeBytes, outputBytes = details.outputSizeBytes,
-        width = details.width, height = details.height, format = details.format.name
+        width = details.width, height = details.height, format = details.format.name,
+        candidateDigest = digest ?: candidateDigest
     )
 }
 
@@ -170,7 +176,17 @@ val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
     }
 }
 
-@Database(entities = [BatchJob::class, BatchItem::class], version = 6, exportSchema = false)
+val MIGRATION_6_7 = object : androidx.room.migration.Migration(6, 7) {
+    override fun migrate(database: androidx.sqlite.db.SupportSQLiteDatabase) {
+        database.execSQL("ALTER TABLE batch_items ADD COLUMN publicationPhase TEXT NOT NULL DEFAULT 'NONE'")
+        database.execSQL("ALTER TABLE batch_items ADD COLUMN targetUri TEXT")
+        database.execSQL("ALTER TABLE batch_items ADD COLUMN targetName TEXT")
+        database.execSQL("ALTER TABLE batch_items ADD COLUMN candidateDigest TEXT")
+        database.execSQL("UPDATE batch_items SET publicationPhase = 'READY' WHERE state = 'PREPARED'")
+    }
+}
+
+@Database(entities = [BatchJob::class, BatchItem::class], version = 7, exportSchema = false)
 abstract class BatchDatabase : RoomDatabase() {
     abstract fun batches(): BatchDao
 }
